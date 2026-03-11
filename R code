@@ -1,0 +1,251 @@
+#초기 세팅
+setwd("/Users/tonykim/desktop/학교/2026 겨울 계절/2026 송영수 랩 인턴")
+require(data.table)
+require(R.utils)
+exp_dt <- fread('EB++AdjustPANCAN_IlluminaHiSeq_RNASeqV2.geneExp.xena.gz', data.table = F)
+head(exp_dt[,1:6])
+
+# deleting gene column
+gene_col <- names(exp_dt)[1]
+genes <- exp_dt[[gene_col]]
+exp_dt[[gene_col]] <- NULL
+
+# convert to matrix
+expr <- as.matrix(exp_dt)
+rownames(expr) <- genes
+
+# make sample IDs compatible with HRD sampleID
+colnames(expr) <- substr(colnames(expr), 1, 15)
+
+# delete repeating gene names, keep first occurence
+if (any(duplicated(colnames(expr)))) {
+  expr <- expr[, !duplicated(colnames(expr)), drop = FALSE]
+}
+
+# ENPP1 vector across samples
+stopifnot("ENPP1" %in% rownames(expr))
+enpp1 <- as.numeric(expr["ENPP1", ])
+
+# Pearson correlation of every gene with ENPP1
+cors <- as.numeric(cor(t(expr), enpp1, method = "pearson", use = "pairwise.complete.obs"))
+names(cors) <- rownames(expr)
+
+# remove ENPP1 itself
+cors <- cors[names(cors) != "ENPP1"]
+
+# top 10 highest (most positive) correlations
+top10_genes <- names(sort(cors, decreasing = TRUE))[1:10]
+
+#build 11 gene dataframe
+sel_genes <- c("ENPP1", top10_genes)
+exp11 <- as.data.frame(t(expr[sel_genes, , drop = FALSE]))
+exp11$sampleID <- rownames(exp11)
+rownames(exp11) <- NULL
+
+# load HRD and keep only sampleID + HRD ----
+hrd_dt <- fread('TCGA.HRD_withSampleID.txt', data.table = TRUE)
+hrd_small <- hrd_dt[, .(sampleID, HRD)]
+
+# merge by sampleID ----
+mergedENPP1HRD <- merge(exp11, hrd_small, by = "sampleID", all.x = TRUE)
+
+# view data table
+View(mergedENPP1HRD)
+dim(mergedENPP1HRD)
+
+# heatmap
+library(pheatmap)
+genes_for_heatmap <- c("ENPP1", top10_genes)
+
+gene_expr <- t(expr[genes_for_heatmap, , drop = FALSE])
+gene_cor <- cor(gene_expr, method = "pearson", use = "pairwise.complete.obs")
+
+pheatmap(
+  gene_cor,
+  clustering_distance_rows = as.dist(1 - gene_cor),
+  clustering_distance_cols = as.dist(1 - gene_cor),
+  clustering_method = "complete",
+  main = "Gene-gene correlation heatmap"
+)
+
+# remove non-numeric columns
+data_kmeans <- mergedENPP1HRD[, !(names(mergedENPP1HRD) %in% c("sampleID","HRD"))]
+
+# convert to matrix
+data_matrix <- as.matrix(data_kmeans)
+
+# scaling data
+data_scaled <- scale(data_matrix)
+
+# K-means clustering ; k setting
+library(cluster)
+k_values <- 2:6
+avg_sil <- numeric(length(k_values))
+
+for(i in seq_along(k_values)) {
+  k <- k_values[i]
+  
+  set.seed(123)
+  km <- kmeans(data_scaled, centers = k, nstart = 25)
+  sil <- silhouette(km$cluster, dist(data_scaled))
+  
+  avg_sil[i] <- mean(sil[, 3])
+}
+
+sil_df <- data.frame(
+  k = k_values,
+  avg_silhouette = avg_sil
+)
+
+plot(
+  sil_df$k,
+  sil_df$avg_silhouette,
+  type = "b",
+  pch = 19,
+  xlab = "Number of clusters (k)",
+  ylab = "Average silhouette width",
+  main = "Silhouette analysis"
+)
+
+# K-means clustering ; k = 2
+
+set.seed(123)
+
+kmeans_result <- kmeans(data_scaled, centers = 2, nstart = 25)
+
+kmeans_result$cluster
+
+mergedENPP1HRD$cluster <- as.factor(kmeans_result$cluster)
+
+# PCA for visualization
+
+library(ggplot2)
+pca <- prcomp(data_scaled)
+pca_df <- data.frame(
+  PC1 = pca$x[,1],
+  PC2 = pca$x[,2],
+  cluster = mergedENPP1HRD$cluster,
+  HRD = mergedENPP1HRD$HRD
+)
+
+ggplot(pca_df, aes(PC1, PC2, color = cluster)) +
+  geom_point(size=3) +
+  theme_classic() +
+  ggtitle("K-means clustering of samples (ENPP1 module)")
+
+#PCA analysis
+target_genes <- c(
+  "THRSP", "ACOX2", "SLC2A10", "ENPP1", "SNX9",
+  "SDC2", "PGCP", "MGP", "CALD1", "ARHGAP29", "FZD4"
+)
+
+# 1) Check which genes exist
+present_genes <- intersect(target_genes, rownames(expr))
+missing_genes <- setdiff(target_genes, rownames(expr))
+
+cat("Present genes:\n")
+print(present_genes)
+
+if (length(missing_genes) > 0) {
+  cat("Missing genes:\n")
+  print(missing_genes)
+}
+
+# 2) Subset expression matrix to selected genes
+expr_sub <- expr[present_genes, , drop = FALSE]
+
+# 3) Transpose so rows = samples, cols = genes
+pca_input <- t(expr_sub)
+
+# 4) Run PCA with scaling
+pca_res <- prcomp(pca_input, center = TRUE, scale. = TRUE)
+
+# 5) Variance explained
+var_explained <- (pca_res$sdev^2) / sum(pca_res$sdev^2)
+var_df <- data.frame(
+  PC = paste0("PC", seq_along(var_explained)),
+  Variance_Explained = var_explained,
+  Percent = 100 * var_explained
+)
+
+print(head(var_df, 10))
+
+# 6) Loadings
+loadings_df <- as.data.frame(pca_res$rotation)
+loadings_df$Gene <- rownames(loadings_df)
+print(loadings_df)
+
+# 7) PCA scores for samples
+scores_df <- as.data.frame(pca_res$x)
+scores_df$SampleID <- rownames(scores_df)
+
+# 8) PC1 vs PC2 plot
+ggplot(scores_df, aes(x = PC1, y = PC2)) +
+  geom_point(alpha = 0.5, size = 1) +
+  labs(
+    title = "PCA of selected genes",
+    x = paste0("PC1 (", round(100 * var_explained[1], 2), "%)"),
+    y = paste0("PC2 (", round(100 * var_explained[2], 2), "%)")
+  ) +
+  theme_classic()
+
+# 9) Scree plot
+ggplot(var_df[1:10, ], aes(x = PC, y = Percent)) +
+  geom_col() +
+  labs(title = "Scree plot", y = "Variance explained (%)") +
+  theme_classic()
+
+#UMAP
+library(umap)
+
+set.seed(123)
+
+umap_result <- umap(data_scaled)
+
+umap_df <- data.frame(
+  UMAP1 = umap_result$layout[, 1],
+  UMAP2 = umap_result$layout[, 2],
+  sampleID = mergedENPP1HRD$sampleID,
+  cluster = mergedENPP1HRD$cluster,
+  HRD = mergedENPP1HRD$HRD
+)
+
+ggplot(umap_df, aes(x = UMAP1, y = UMAP2, color = cluster)) +
+  geom_point(size = 3) +
+  theme_classic() +
+  labs(
+    title = "UMAP of samples (ENPP1 module)",
+    x = "UMAP1",
+    y = "UMAP2"
+  )
+
+
+#t-SNE
+library(Rtsne)
+
+set.seed(123)
+
+tsne_result <- Rtsne(
+  data_scaled,
+  dims = 2,
+  perplexity = 30,
+  verbose = TRUE,
+  max_iter = 1000
+)
+
+tsne_df <- data.frame(
+  tSNE1 = tsne_result$Y[, 1],
+  tSNE2 = tsne_result$Y[, 2],
+  sampleID = mergedENPP1HRD$sampleID,
+  cluster = mergedENPP1HRD$cluster,
+  HRD = mergedENPP1HRD$HRD
+)
+
+ggplot(tsne_df, aes(x = tSNE1, y = tSNE2, color = cluster)) +
+  geom_point(size = 3) +
+  theme_classic() +
+  labs(
+    title = "t-SNE of samples (ENPP1 module)",
+    x = "t-SNE1",
+    y = "t-SNE2"
+  )
